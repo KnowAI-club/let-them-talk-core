@@ -17,6 +17,7 @@ import type {
   ContextSlice,
   MeshAuditEvent,
   NodeOutputEntry,
+  NodeProgressEntry,
   OutcomeCodeName,
   TaskDispatch,
   TaskGraph,
@@ -31,6 +32,7 @@ import { BanditUtilityRouter } from './bandit-router.ts';
 import { RuntimeSettingsStore } from './settings-store.ts';
 import {
   DeadlockAndYieldBroker,
+  computeGraphWaves,
   computeIntentFingerprint,
   decomposeCompoundPrompt,
   validateTaskDag,
@@ -65,6 +67,7 @@ interface GraphRunState {
   caller_plugin_id: string;
   caller_turn_id: string;
   status: 'RUNNING' | 'COMPLETED' | 'FAILED';
+  started_at_ms: number;
   completedOutputs: Map<string, ArtifactRef>;
   nodeOutputs: Map<string, NodeOutputEntry>;
   waiters: Array<() => void>;
@@ -72,6 +75,8 @@ interface GraphRunState {
   failedPluginsByNode: Map<string, Set<string>>;
   nodeToAttempt: Map<string, string>;
   nodeToPlugin: Map<string, string>;
+  nodeStartedAtMs: Map<string, number>;
+  nodeCompletedAtMs: Map<string, number>;
   // Maps clarification sub-attempt -> parent suspended attempt
   clarifyWaiters: Map<string, { parentAttemptId: string; parentPluginId: string; continuationRef: ArtifactRef }>;
 }
@@ -546,6 +551,7 @@ export class ControlPlaneServer {
     // Connected-subset feasibility check & DIFC Sink Gate on every node
     const unsatisfied: string[] = [];
     const plannedNodes: string[] = [];
+    const plannedByNode = new Map<string, string>();
 
     for (const node of graph.nodes) {
       // DLP scrub node instruction before dispatch
@@ -583,6 +589,7 @@ export class ControlPlaneServer {
           approval_ticket_id: sinkCheck.ticket.ticket_id,
           approval_reason: sinkCheck.ticket.reason,
           planned_nodes: [],
+          waves: [],
         });
       }
 
@@ -591,8 +598,14 @@ export class ControlPlaneServer {
         unsatisfied.push(`${node.node_id}:${node.pillar}`);
       } else {
         plannedNodes.push(`${node.node_id}->${candidate.plugin_id}`);
+        plannedByNode.set(node.node_id, candidate.plugin_id);
       }
     }
+
+    const waves = computeGraphWaves(graph).map(
+      (layer, idx) =>
+        `Wave ${idx + 1}: ${layer.map((id) => `${id}->${plannedByNode.get(id) ?? 'unassigned'}`).join(', ')}`,
+    );
 
     if (unsatisfied.length > 0) {
       return cb(null, {
@@ -601,6 +614,7 @@ export class ControlPlaneServer {
         approval_ticket_id: '',
         approval_reason: '',
         planned_nodes: plannedNodes,
+        waves,
       });
     }
 
@@ -612,6 +626,7 @@ export class ControlPlaneServer {
       approval_ticket_id: '',
       approval_reason: '',
       planned_nodes: plannedNodes,
+      waves,
     });
   }
 
@@ -650,6 +665,45 @@ export class ControlPlaneServer {
     return candidate;
   }
 
+  buildNodeStates(state: GraphRunState): NodeProgressEntry[] {
+    const now = Date.now();
+    return state.graph.nodes.map((node) => {
+      const out = state.nodeOutputs.get(node.node_id);
+      const pluginId = out?.plugin_id || state.nodeToPlugin.get(node.node_id) || node.explicit_plugin_id || '';
+      const started = state.nodeStartedAtMs.get(node.node_id);
+      const completed = state.nodeCompletedAtMs.get(node.node_id);
+      if (out) {
+        const ok = out.outcome === OutcomeCode.SUCCEEDED || out.outcome === OutcomeCode.PARTIAL;
+        return {
+          node_id: node.node_id,
+          pillar: String(node.pillar),
+          plugin_id: pluginId,
+          state: ok ? 'COMPLETED' : 'FAILED',
+          elapsed_ms: started ? Math.max(0, (completed ?? now) - started) : 0,
+          outcome: String(out.outcome),
+        };
+      }
+      if (state.dispatchedNodes.has(node.node_id)) {
+        return {
+          node_id: node.node_id,
+          pillar: String(node.pillar),
+          plugin_id: pluginId,
+          state: 'DISPATCHED',
+          elapsed_ms: started ? Math.max(0, now - started) : 0,
+          outcome: '',
+        };
+      }
+      return {
+        node_id: node.node_id,
+        pillar: String(node.pillar),
+        plugin_id: pluginId,
+        state: 'QUEUED',
+        elapsed_ms: 0,
+        outcome: '',
+      };
+    });
+  }
+
   private handleAwaitTaskGraph(call: any, cb: any): void {
     const req = call.request;
     const graphId = req.graph_id || '';
@@ -660,6 +714,7 @@ export class ControlPlaneServer {
         completed: false,
         status: 'NOT_FOUND',
         outputs: [],
+        node_states: [],
       });
     }
 
@@ -669,6 +724,7 @@ export class ControlPlaneServer {
         completed: state.status !== 'RUNNING',
         status: state.status,
         outputs: Array.from(state.nodeOutputs.values()),
+        node_states: this.buildNodeStates(state),
       });
     };
 
@@ -711,6 +767,7 @@ export class ControlPlaneServer {
       caller_plugin_id: callerPluginId,
       caller_turn_id: callerTurnId,
       status: 'RUNNING',
+      started_at_ms: Date.now(),
       completedOutputs: new Map(),
       nodeOutputs: new Map(),
       waiters: [],
@@ -718,6 +775,8 @@ export class ControlPlaneServer {
       failedPluginsByNode: new Map(),
       nodeToAttempt: new Map(),
       nodeToPlugin: new Map(),
+      nodeStartedAtMs: new Map(),
+      nodeCompletedAtMs: new Map(),
       clarifyWaiters: new Map(),
     };
     this.graphs.set(graph.graph_id, state);
@@ -837,6 +896,7 @@ export class ControlPlaneServer {
       return;
     }
 
+    state.nodeCompletedAtMs.set(nodeId, Date.now());
     state.nodeOutputs.set(nodeId, {
       node_id: nodeId,
       plugin_id: failedPluginId,
@@ -933,6 +993,9 @@ export class ControlPlaneServer {
 
       state.dispatchedNodes.add(node.node_id);
       state.nodeToPlugin.set(node.node_id, candidate.plugin_id);
+      if (!state.nodeStartedAtMs.has(node.node_id)) {
+        state.nodeStartedAtMs.set(node.node_id, Date.now());
+      }
 
       const attemptId = `att_${node.node_id}_${crypto.randomBytes(4).toString('hex')}`;
       const turnId = `turn_${attemptId}`;
@@ -1230,6 +1293,7 @@ export class ControlPlaneServer {
       if (done.output) {
         state.completedOutputs.set(meta.nodeId, done.output);
       }
+      state.nodeCompletedAtMs.set(meta.nodeId, Date.now());
       state.nodeOutputs.set(meta.nodeId, {
         node_id: meta.nodeId,
         plugin_id: pluginId,

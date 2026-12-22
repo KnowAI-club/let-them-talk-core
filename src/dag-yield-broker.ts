@@ -97,6 +97,42 @@ export function validateTaskDag(
 }
 
 /**
+ * Computes level-by-level parallel execution waves using Kahn's layering algorithm.
+ */
+export function computeGraphWaves(graph: TaskGraph): string[][] {
+  const indegree = new Map<string, number>();
+  const adj = new Map<string, string[]>();
+  for (const n of graph.nodes) {
+    indegree.set(n.node_id, 0);
+    adj.set(n.node_id, []);
+  }
+  for (const e of graph.edges ?? []) {
+    if (indegree.has(e.from_node) && indegree.has(e.to_node)) {
+      adj.get(e.from_node)!.push(e.to_node);
+      indegree.set(e.to_node, (indegree.get(e.to_node) ?? 0) + 1);
+    }
+  }
+  let frontier: string[] = [];
+  for (const n of graph.nodes) {
+    if ((indegree.get(n.node_id) ?? 0) === 0) frontier.push(n.node_id);
+  }
+  const waves: string[][] = [];
+  while (frontier.length > 0) {
+    waves.push(frontier);
+    const next: string[] = [];
+    for (const cur of frontier) {
+      for (const nxt of adj.get(cur) ?? []) {
+        const d = (indegree.get(nxt) ?? 1) - 1;
+        indegree.set(nxt, d);
+        if (d === 0) next.push(nxt);
+      }
+    }
+    frontier = next;
+  }
+  return waves;
+}
+
+/**
  * Deterministically decomposes a multi-pillar CompoundPrompt into an atomic 1-pillar-per-node DAG
  * respecting natural producer -> consumer flow: RESEARCH -> CODING / TASKS -> CONTENT.
  */
@@ -147,22 +183,39 @@ export function decomposeCompoundPrompt(
   }
 
   const has = (id: string) => nodes.some((n) => n.node_id === id);
-  if (has('n_memory') && has('n_research')) {
-    edges.push({ from_node: 'n_memory', to_node: 'n_research', role: 'prior_memory' });
-  }
-  if (has('n_research') && has('n_coding')) {
-    edges.push({ from_node: 'n_research', to_node: 'n_coding', role: 'research_evidence' });
-  }
-  if (has('n_research') && has('n_tasks')) {
-    edges.push({ from_node: 'n_research', to_node: 'n_tasks', role: 'research_evidence' });
-  }
-  if (has('n_coding') && has('n_content')) {
-    edges.push({ from_node: 'n_coding', to_node: 'n_content', role: 'technical_artifact' });
-  } else if (has('n_research') && has('n_content')) {
-    edges.push({ from_node: 'n_research', to_node: 'n_content', role: 'research_evidence' });
-  }
-  if (has('n_tasks') && has('n_content')) {
-    edges.push({ from_node: 'n_tasks', to_node: 'n_content', role: 'schedule_context' });
+  const fastParallel = dagSettings?.fast_parallel_waves !== false;
+  if (fastParallel) {
+    // v1.2 Fast 2-Wave Parallel DAG:
+    // Wave 1 (parallel roots): n_memory || n_research
+    // Wave 2 (parallel fan-out): n_coding || n_tasks || n_content
+    const wave2 = ['n_coding', 'n_tasks', 'n_content'].filter(has);
+    for (const target of wave2) {
+      if (has('n_memory')) {
+        edges.push({ from_node: 'n_memory', to_node: target, role: 'prior_memory' });
+      }
+      if (has('n_research')) {
+        edges.push({ from_node: 'n_research', to_node: target, role: 'research_evidence' });
+      }
+    }
+  } else {
+    // Legacy 4-wave serial chain: n_memory -> n_research -> n_coding/n_tasks -> n_content
+    if (has('n_memory') && has('n_research')) {
+      edges.push({ from_node: 'n_memory', to_node: 'n_research', role: 'prior_memory' });
+    }
+    if (has('n_research') && has('n_coding')) {
+      edges.push({ from_node: 'n_research', to_node: 'n_coding', role: 'research_evidence' });
+    }
+    if (has('n_research') && has('n_tasks')) {
+      edges.push({ from_node: 'n_research', to_node: 'n_tasks', role: 'research_evidence' });
+    }
+    if (has('n_coding') && has('n_content')) {
+      edges.push({ from_node: 'n_coding', to_node: 'n_content', role: 'technical_artifact' });
+    } else if (has('n_research') && has('n_content')) {
+      edges.push({ from_node: 'n_research', to_node: 'n_content', role: 'research_evidence' });
+    }
+    if (has('n_tasks') && has('n_content')) {
+      edges.push({ from_node: 'n_tasks', to_node: 'n_content', role: 'schedule_context' });
+    }
   }
 
   return {
