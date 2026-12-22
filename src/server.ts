@@ -25,7 +25,7 @@ import type {
 import { ArtifactCasStore } from './cas-store.ts';
 import { LeaseFenceAndWal } from './lease-fence.ts';
 import { SharedMemoryEngine } from './memory-engine.ts';
-import { DifcSecurityEngine } from './difc-security.ts';
+import { DifcSecurityEngine, isNamespaceAllowed } from './difc-security.ts';
 import type { PendingApprovalTicket } from './difc-security.ts';
 import { BanditUtilityRouter } from './bandit-router.ts';
 import { RuntimeSettingsStore } from './settings-store.ts';
@@ -534,6 +534,15 @@ export class ControlPlaneServer {
       return cb({ code: grpc.status.INVALID_ARGUMENT, message: validation.error });
     }
 
+    const graphNs = graph.namespace || 'global';
+    if (callerPlugin && this.security.pluginNamespaces.has(callerPlugin)) {
+      try {
+        this.security.assertNamespaceAllowed(callerPlugin, graphNs);
+      } catch (err: any) {
+        return cb({ code: grpc.status.PERMISSION_DENIED, message: err.message });
+      }
+    }
+
     // Connected-subset feasibility check & DIFC Sink Gate on every node
     const unsatisfied: string[] = [];
     const plannedNodes: string[] = [];
@@ -577,7 +586,7 @@ export class ControlPlaneServer {
         });
       }
 
-      const candidate = this.resolveNodeCandidate(node);
+      const candidate = this.resolveNodeCandidate(node, undefined, graphNs);
       if (!candidate) {
         unsatisfied.push(`${node.node_id}:${node.pillar}`);
       } else {
@@ -606,24 +615,33 @@ export class ControlPlaneServer {
     });
   }
 
-  private resolveNodeCandidate(node: TaskNode, excludePlugins?: Set<string>) {
+  private resolveNodeCandidate(node: TaskNode, excludePlugins?: Set<string>, namespace = 'global') {
     const allowOffline = this.settingsStore.get().routing.allow_offline_wal_queueing;
+    const effectiveExclude = new Set<string>(excludePlugins ?? []);
+    if (namespace) {
+      for (const [pid, allowed] of this.security.pluginNamespaces.entries()) {
+        if (!isNamespaceAllowed(namespace, allowed)) {
+          effectiveExclude.add(pid);
+        }
+      }
+    }
     let candidate = this.router.selectBest({
       pillar: node.pillar,
       reqFeatures: node.req_features,
       optFeatures: node.opt_features,
       explicitPluginId: node.explicit_plugin_id || undefined,
-      excludePlugins,
+      excludePlugins: effectiveExclude,
       allowOffline,
     });
 
-    if (!candidate && node.fallbacks && node.fallbacks.length > 0) {
+    // Never silently fall back to a different plugin when the caller explicitly pinned a target plugin
+    if (!candidate && !node.explicit_plugin_id && node.fallbacks && node.fallbacks.length > 0) {
       for (const fb of node.fallbacks) {
         candidate = this.router.selectBest({
           pillar: fb,
           reqFeatures: 0,
           optFeatures: node.opt_features,
-          excludePlugins,
+          excludePlugins: effectiveExclude,
           allowOffline,
         });
         if (candidate) break;
@@ -658,7 +676,14 @@ export class ControlPlaneServer {
       return respond();
     }
 
-    const timeoutMs = Math.min(Number(req.timeout_ms) || 30_000, 120_000);
+    const rawTimeout = req.timeout_ms;
+    const timeoutMs =
+      rawTimeout !== undefined && rawTimeout !== null && Number(rawTimeout) <= 0
+        ? 0
+        : Math.min(Number(rawTimeout) || 30_000, 120_000);
+    if (timeoutMs === 0) {
+      return respond();
+    }
     let settled = false;
 
     const onDone = () => {
@@ -798,7 +823,7 @@ export class ControlPlaneServer {
       node.explicit_plugin_id = '';
     }
 
-    const fallback = this.resolveNodeCandidate(node, excluded);
+    const fallback = this.resolveNodeCandidate(node, excluded, state.graph.namespace || 'global');
     if (fallback) {
       this.emitAudit(
         'ROUTER',
@@ -903,7 +928,7 @@ export class ControlPlaneServer {
       const allDepsDone = deps.every((d) => state.completedOutputs.has(d.from_node));
       if (!allDepsDone) continue;
 
-      const candidate = this.resolveNodeCandidate(node);
+      const candidate = this.resolveNodeCandidate(node, state.failedPluginsByNode.get(node.node_id), state.graph.namespace || 'global');
       if (!candidate) continue;
 
       state.dispatchedNodes.add(node.node_id);
@@ -937,6 +962,15 @@ export class ControlPlaneServer {
       this.security.getOrCreateTurn(turnId, candidate.plugin_id, inheritedIntegrity, callerTurn.conf_mask);
 
       const dagCfg = this.settingsStore.get().dag;
+      const perNodeMs = Math.max(dagCfg.default_deadline_ms || 120_000, 180_000);
+      const isFailover = (state.failedPluginsByNode.get(node.node_id)?.size ?? 0) > 0;
+      const explicitGraphDeadline = Number(state.graph.deadline_unix_ms || 0);
+      const attemptDeadline =
+        explicitGraphDeadline > 0
+          ? isFailover && explicitGraphDeadline <= Date.now()
+            ? Date.now() + Math.min(perNodeMs, 30_000)
+            : explicitGraphDeadline
+          : Date.now() + perNodeMs;
       const intentFp = computeIntentFingerprint(node.instruction, inputs);
       const dispatch: TaskDispatch = {
         seq_no: 0,
@@ -954,7 +988,7 @@ export class ControlPlaneServer {
         inherited_conf_mask: callerTurn.conf_mask,
         remaining_hops: state.graph.max_hops || dagCfg.default_max_hops,
         remaining_clarify_rounds: dagCfg.default_clarify_rounds,
-        deadline_unix_ms: state.graph.deadline_unix_ms || Date.now() + dagCfg.default_deadline_ms,
+        deadline_unix_ms: attemptDeadline,
         target_tool_id: node.target_tool_id || 'mesh.read_only',
       };
 
@@ -993,7 +1027,8 @@ export class ControlPlaneServer {
 
       if (this.activeStreams.has(candidate.plugin_id)) {
         this.flushPendingWal(candidate.plugin_id);
-      } else if (this.onWakePlugin) {
+      }
+      if (this.onWakePlugin) {
         this.onWakePlugin(candidate.plugin_id, seqNo, dispatch);
       }
     }
@@ -1135,12 +1170,7 @@ export class ControlPlaneServer {
 
   private handleTaskComplete(pluginId: string, done: any): void {
     const meta = this.attemptToMeta.get(done.attempt_id);
-    if (!meta) return;
-
-    const finishedAttempt = this.broker.completeAttempt(done.attempt_id);
-    if (finishedAttempt?.slot_held) {
-      this.router.decrementInflight(pluginId);
-    }
+    if (!meta || meta.pluginId !== pluginId) return;
 
     const state = this.graphs.get(meta.graphId);
     if (!state) return;
@@ -1181,6 +1211,12 @@ export class ControlPlaneServer {
         this.flushPendingWal(waiter.parentPluginId);
       }
       return;
+    }
+
+    const finishedAttempt = this.broker.completeAttempt(done.attempt_id);
+    if (!finishedAttempt) return;
+    if (finishedAttempt.slot_held) {
+      this.router.decrementInflight(pluginId);
     }
 
     this.router.recordOutcome(
@@ -1515,11 +1551,12 @@ export class ControlPlaneServer {
     const entry = { filterGraphId, call };
     this.watchers.add(entry);
 
-    // Replay recent history so late-joining CLI/mobile dashboards see context immediately
-    for (const evt of this.auditHistory.slice(-30)) {
-      if (!filterGraphId || evt.graph_id === filterGraphId) {
-        call.write(evt);
-      }
+    // Filter before slicing so graph-specific log queries don't lose older events
+    const filtered = filterGraphId
+      ? this.auditHistory.filter((evt) => evt.graph_id === filterGraphId)
+      : this.auditHistory;
+    for (const evt of filtered.slice(-50)) {
+      call.write(evt);
     }
 
     const remove = () => this.watchers.delete(entry);

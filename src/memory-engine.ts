@@ -632,9 +632,14 @@ export class SharedMemoryEngine {
     this.purgeExpiredScratch(now);
 
     const cfg = this.getSettings().memory;
-    const tiers = input.tiers && input.tiers.length > 0 ? input.tiers : [MemoryTier.CANONICAL];
+    const rawTiers = input.tiers && input.tiers.length > 0 ? input.tiers : [MemoryTier.CANONICAL];
+    const tiers = rawTiers.map((t) => {
+      const u = String(t || '').trim().toUpperCase();
+      return (u.startsWith('TIER_') ? u : `TIER_${u}`) as MemoryTierName;
+    });
     const limit = Math.min(Math.max(1, input.limit ?? 10), cfg.max_query_limit);
     const ftsMatch = sanitizeFtsQuery(input.ftsQuery ?? '');
+    const allNamespaces = input.namespace === '*';
     const results: MemoryRecord[] = [];
 
     for (const tier of tiers) {
@@ -655,50 +660,90 @@ export class SharedMemoryEngine {
         const minRank = IntegrityRank[input.minIntegrity ?? IntegrityLevel.UNTRUSTED_EXTERNAL] ?? 0;
         let rows: any[];
         if (ftsMatch) {
-          rows = this.db
-            .prepare(
-              `SELECT e.* FROM episodic_fts f
-               JOIN episodic_memories e ON e.memory_id = f.memory_id
-               WHERE f.episodic_fts MATCH ? AND e.namespace = ? AND e.integrity_rank >= ?
-               ORDER BY bm25(episodic_fts), e.created_at_ms DESC
-               LIMIT ?`,
-            )
-            .all(ftsMatch, input.namespace, minRank, limit) as any[];
+          rows = allNamespaces
+            ? (this.db
+                .prepare(
+                  `SELECT e.* FROM episodic_fts f
+                   JOIN episodic_memories e ON e.memory_id = f.memory_id
+                   WHERE f.episodic_fts MATCH ? AND e.integrity_rank >= ?
+                   ORDER BY bm25(episodic_fts), e.created_at_ms DESC
+                   LIMIT ?`,
+                )
+                .all(ftsMatch, minRank, limit) as any[])
+            : (this.db
+                .prepare(
+                  `SELECT e.* FROM episodic_fts f
+                   JOIN episodic_memories e ON e.memory_id = f.memory_id
+                   WHERE f.episodic_fts MATCH ? AND e.namespace = ? AND e.integrity_rank >= ?
+                   ORDER BY bm25(episodic_fts), e.created_at_ms DESC
+                   LIMIT ?`,
+                )
+                .all(ftsMatch, input.namespace, minRank, limit) as any[]);
         } else {
-          rows = this.db
-            .prepare(
-              `SELECT * FROM episodic_memories
-               WHERE namespace = ? AND integrity_rank >= ?
-               ORDER BY created_at_ms DESC LIMIT ?`,
-            )
-            .all(input.namespace, minRank, limit) as any[];
+          rows = allNamespaces
+            ? (this.db
+                .prepare(
+                  `SELECT * FROM episodic_memories
+                   WHERE integrity_rank >= ?
+                   ORDER BY created_at_ms DESC LIMIT ?`,
+                )
+                .all(minRank, limit) as any[])
+            : (this.db
+                .prepare(
+                  `SELECT * FROM episodic_memories
+                   WHERE namespace = ? AND integrity_rank >= ?
+                   ORDER BY created_at_ms DESC LIMIT ?`,
+                )
+                .all(input.namespace, minRank, limit) as any[]);
         }
         for (const r of rows) results.push(this.rowToEpisodicRecord(r));
       } else if (tier === MemoryTier.CANONICAL) {
         // Canonical recall defaults to configured canonical_min_integrity to isolate raw untrusted scrapes
-        const minRank = IntegrityRank[input.minIntegrity ?? cfg.canonical_min_integrity] ?? 1;
+        const minRank =
+          IntegrityRank[
+            input.minIntegrity ??
+              (input.includeSuperseded ? IntegrityLevel.UNTRUSTED_EXTERNAL : cfg.canonical_min_integrity)
+          ] ?? 0;
         const statusFilter = input.includeSuperseded
-          ? `c.status IN ('ACTIVE', 'SUPERSEDED', 'CONFLICTED')`
+          ? `c.status IN ('ACTIVE', 'SUPERSEDED', 'CONFLICTED', 'PROPOSED')`
           : `c.status = 'ACTIVE'`;
         let rows: any[];
         if (ftsMatch) {
-          rows = this.db
-            .prepare(
-              `SELECT c.* FROM canonical_fts f
-               JOIN canonical_memories c ON c.memory_id = f.memory_id
-               WHERE f.canonical_fts MATCH ? AND c.namespace = ? AND c.integrity_rank >= ? AND ${statusFilter}
-               ORDER BY bm25(canonical_fts), c.created_at_ms DESC
-               LIMIT ?`,
-            )
-            .all(ftsMatch, input.namespace, minRank, limit) as any[];
+          rows = allNamespaces
+            ? (this.db
+                .prepare(
+                  `SELECT c.* FROM canonical_fts f
+                   JOIN canonical_memories c ON c.memory_id = f.memory_id
+                   WHERE f.canonical_fts MATCH ? AND c.integrity_rank >= ? AND ${statusFilter}
+                   ORDER BY bm25(canonical_fts), c.created_at_ms DESC
+                   LIMIT ?`,
+                )
+                .all(ftsMatch, minRank, limit) as any[])
+            : (this.db
+                .prepare(
+                  `SELECT c.* FROM canonical_fts f
+                   JOIN canonical_memories c ON c.memory_id = f.memory_id
+                   WHERE f.canonical_fts MATCH ? AND c.namespace = ? AND c.integrity_rank >= ? AND ${statusFilter}
+                   ORDER BY bm25(canonical_fts), c.created_at_ms DESC
+                   LIMIT ?`,
+                )
+                .all(ftsMatch, input.namespace, minRank, limit) as any[]);
         } else {
-          rows = this.db
-            .prepare(
-              `SELECT * FROM canonical_memories c
-               WHERE c.namespace = ? AND c.integrity_rank >= ? AND ${statusFilter}
-               ORDER BY c.created_at_ms DESC LIMIT ?`,
-            )
-            .all(input.namespace, minRank, limit) as any[];
+          rows = allNamespaces
+            ? (this.db
+                .prepare(
+                  `SELECT * FROM canonical_memories c
+                   WHERE c.integrity_rank >= ? AND ${statusFilter}
+                   ORDER BY c.created_at_ms DESC LIMIT ?`,
+                )
+                .all(minRank, limit) as any[])
+            : (this.db
+                .prepare(
+                  `SELECT * FROM canonical_memories c
+                   WHERE c.namespace = ? AND c.integrity_rank >= ? AND ${statusFilter}
+                   ORDER BY c.created_at_ms DESC LIMIT ?`,
+                )
+                .all(input.namespace, minRank, limit) as any[]);
         }
         for (const r of rows) results.push(this.rowToCanonicalRecord(r));
       }

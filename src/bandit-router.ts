@@ -18,6 +18,7 @@ export interface PluginRuntimeEntry {
   supports_yield: boolean;
   max_concurrency: number;
   inflight: number;
+  last_consumer_activity_ms?: number;
   pillars: Map<CapabilityPillarName, PillarRegistration>;
 }
 
@@ -119,6 +120,7 @@ export class BanditUtilityRouter {
       supports_yield: params.supportsYield,
       max_concurrency: Math.max(1, params.maxConcurrency || 2),
       inflight: existing?.inflight ?? 0,
+      last_consumer_activity_ms: existing?.last_consumer_activity_ms,
       pillars: pillarMap,
     });
   }
@@ -126,6 +128,11 @@ export class BanditUtilityRouter {
   setOnline(pluginId: string, online: boolean): void {
     const entry = this.plugins.get(pluginId);
     if (entry) entry.online = online;
+  }
+
+  markConsumerActive(pluginId: string, nowMs = Date.now()): void {
+    const entry = this.plugins.get(pluginId);
+    if (entry) entry.last_consumer_activity_ms = nowMs;
   }
 
   incrementInflight(pluginId: string): void {
@@ -215,6 +222,10 @@ export class BanditUtilityRouter {
     const allowOffline = params.allowOffline ?? cfg.allow_offline_wal_queueing;
     const sla = cfg.pillar_sla_ms[params.pillar] ?? PillarSlaMs[params.pillar] ?? 15_000;
     const preferredOrder = cfg.preferred_plugins_by_pillar[params.pillar] ?? [];
+    const activeWindowMs = 15 * 60_000;
+    const anyActiveConsumer = Array.from(this.plugins.values()).some(
+      (p) => (p.last_consumer_activity_ms ?? 0) > now - activeWindowMs,
+    );
     const out: ScoredCandidate[] = [];
 
     for (const plugin of this.plugins.values()) {
@@ -258,6 +269,9 @@ export class BanditUtilityRouter {
       }
 
       if (!plugin.online) utility *= allowOffline ? cfg.offline_utility_multiplier : 0;
+      if (anyActiveConsumer && (plugin.last_consumer_activity_ms ?? 0) <= now - activeWindowMs) {
+        utility *= 0.25;
+      }
       if (circuitOpen) utility = 0;
       if (saturated && cfg.protocol !== RoutingProtocol.STRICT_PRIORITY) {
         utility *= cfg.saturated_utility_multiplier;
@@ -306,8 +320,10 @@ export class BanditUtilityRouter {
 
     if (params.explicitPluginId) {
       if (this.isPluginDisabled(params.explicitPluginId)) return null;
+      if (params.excludePlugins?.has(params.explicitPluginId)) return null;
       const p = this.plugins.get(params.explicitPluginId);
       if (!p) return null;
+      if (!allowOffline && !p.online) return null;
       const st = this.stats.get(this.statKey(p.plugin_id, params.pillar));
       return {
         plugin_id: p.plugin_id,

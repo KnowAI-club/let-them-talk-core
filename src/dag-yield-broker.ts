@@ -169,7 +169,7 @@ export function decomposeCompoundPrompt(
     graph_id: graphId,
     nodes,
     edges,
-    deadline_unix_ms: compound.deadline_unix_ms || Date.now() + (dagSettings?.default_deadline_ms ?? 120_000),
+    deadline_unix_ms: compound.deadline_unix_ms || 0,
     max_hops: dagSettings?.default_max_hops ?? 4,
     namespace: compound.namespace || 'global',
   };
