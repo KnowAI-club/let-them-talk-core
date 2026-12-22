@@ -441,6 +441,11 @@ export class ControlPlaneServer {
         }, transportCfg.stream_rotate_after_sec * 1000);
         rec.rotateTimer.unref?.();
 
+        const prev = this.activeStreams.get(pluginId);
+        if (prev && prev.call !== call) {
+          if (prev.heartbeatTimer) clearInterval(prev.heartbeatTimer);
+          if (prev.rotateTimer) clearTimeout(prev.rotateTimer);
+        }
         this.activeStreams.set(pluginId, rec);
         this.router.setOnline(pluginId, true);
         this.flushPendingWal(pluginId);
@@ -474,7 +479,7 @@ export class ControlPlaneServer {
     const cleanup = () => {
       if (boundPluginId) {
         const cur = this.activeStreams.get(boundPluginId);
-        if (cur && cur.lease_epoch === boundEpoch) {
+        if (cur && cur.call === call) {
           if (cur.heartbeatTimer) clearInterval(cur.heartbeatTimer);
           if (cur.rotateTimer) clearTimeout(cur.rotateTimer);
           this.activeStreams.delete(boundPluginId);
