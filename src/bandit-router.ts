@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
 import {
+  CapabilityPillar,
+  ConfidentialityMask,
+  ConnectorMode,
+  EffectClass,
+  FeatureFlags,
   OutcomeCode,
   PillarSlaMs,
   RoutingProtocol,
@@ -86,6 +91,68 @@ export class BanditUtilityRouter {
   private getWeightOverride(pluginId: string, pillar: CapabilityPillarName): number | undefined {
     const ov = this.getSettings().routing.plugin_overrides[pluginId];
     return ov?.weight_overrides?.[pillar];
+  }
+
+  private getEffectivePillarSpec(
+    plugin: PluginRuntimeEntry,
+    pillar: CapabilityPillarName,
+  ): PillarRegistration | undefined {
+    const connectors = this.getSettings().connectors || {};
+    let managedFlagsMask = 0;
+    let assignedFlagsMask = 0;
+    let dynamicGrant = false;
+    let dynamicWrite = false;
+
+    for (const conn of Object.values(connectors)) {
+      if (!conn || !conn.enabled) continue;
+      const flagBit = Number((FeatureFlags as Record<string, number>)[conn.feature_flag] || 0);
+      if (flagBit) managedFlagsMask |= flagBit;
+      const agents = Array.isArray(conn.assigned_agents) ? conn.assigned_agents : [];
+      const isAssigned = agents.includes('*') || agents.includes(plugin.plugin_id);
+      if (!isAssigned) continue;
+      if (flagBit) assignedFlagsMask |= flagBit;
+      const grantPillars =
+        Array.isArray(conn.grant_pillars) && conn.grant_pillars.length > 0
+          ? conn.grant_pillars
+          : [CapabilityPillar.RESEARCH];
+      if (grantPillars.includes(pillar)) {
+        dynamicGrant = true;
+        if (conn.mode === ConnectorMode.READ_WRITE) dynamicWrite = true;
+      }
+    }
+
+    const baseSpec = plugin.pillars.get(pillar);
+    if (baseSpec) {
+      const effectiveMask = ((baseSpec.supported_features_mask >>> 0) & ~managedFlagsMask) | assignedFlagsMask;
+      return {
+        ...baseSpec,
+        supported_features_mask: effectiveMask,
+      };
+    }
+
+    if (!dynamicGrant) return undefined;
+
+    const key = this.statKey(plugin.plugin_id, pillar);
+    if (!this.stats.has(key)) {
+      const cfg = this.getSettings().routing;
+      const sla = cfg.pillar_sla_ms[pillar] ?? PillarSlaMs[pillar] ?? 10_000;
+      this.stats.set(key, {
+        alpha: 4 * 0.9,
+        beta: 4 * 0.1,
+        ewmaLatencyMs: sla * 0.35,
+        consecutiveFailures: 0,
+        circuitOpenUntilMs: 0,
+        cooldownStep: 0,
+      });
+    }
+
+    return {
+      pillar,
+      supported_features_mask: assignedFlagsMask,
+      prior_weight: 0.9,
+      max_sink_effect: dynamicWrite ? EffectClass.EXTERNAL_MUTATION : EffectClass.READ_ONLY,
+      allowed_egress_conf_mask: ConfidentialityMask.PUBLIC | ConfidentialityMask.WORKSPACE_INTERNAL,
+    };
   }
 
   registerPlugin(params: {
@@ -231,7 +298,7 @@ export class BanditUtilityRouter {
     for (const plugin of this.plugins.values()) {
       if (this.isPluginDisabled(plugin.plugin_id)) continue;
       if (params.excludePlugins?.has(plugin.plugin_id)) continue;
-      const spec = plugin.pillars.get(params.pillar);
+      const spec = this.getEffectivePillarSpec(plugin, params.pillar);
       if (!spec) continue;
       if (((spec.supported_features_mask >>> 0) & reqMask) !== reqMask) continue;
 

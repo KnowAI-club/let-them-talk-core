@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
-import { CapabilityPillar, PillarMask, WireLimits } from '@let-them-talk/proto';
+import { CapabilityPillar, ConnectorMode, FeatureFlags, PillarMask, WireLimits } from '@let-them-talk/proto';
 import type {
   CapabilityPillarName,
   CompoundPrompt,
   ContextSlice,
   DependencyEdge,
   MeshRuntimeSettings,
+  PlatformConnectorConfig,
   TaskGraph,
   TaskNode,
 } from '@let-them-talk/proto';
@@ -139,6 +140,7 @@ export function computeGraphWaves(graph: TaskGraph): string[][] {
 export function decomposeCompoundPrompt(
   compound: CompoundPrompt,
   dagSettings?: MeshRuntimeSettings['dag'],
+  connectors?: Record<string, PlatformConnectorConfig>,
 ): TaskGraph {
   const graphId = `grp_${crypto.randomBytes(6).toString('hex')}`;
   const mask = compound.pillars_mask >>> 0;
@@ -151,12 +153,49 @@ export function decomposeCompoundPrompt(
   const toolFor = (pillar: CapabilityPillarName, fallbackTool: string): string =>
     dagSettings?.pillar_default_tools?.[pillar] || fallbackTool;
 
-  const addNode = (id: string, pillar: CapabilityPillarName, directive: string, fallbackTool = 'mesh.read_only') => {
+  // Match enabled Platform Connectors against prompt trigger keywords
+  const promptLower = String(compound.prompt || '').toLowerCase();
+  let matchedFeatureMask = 0;
+  let mutationToolId = '';
+  const isMutationPrompt =
+    /\b(publish|post\s+(?:this|a|the|to)|reply\s+to|comment\s+on|upload|schedule\s+(?:reel|post)|delete\s+(?:post|comment)|send\s+dm)\b/i.test(
+      compound.prompt || '',
+    );
+  for (const conn of Object.values(connectors || {})) {
+    if (!conn || !conn.enabled || !Array.isArray(conn.assigned_agents) || conn.assigned_agents.length === 0) {
+      continue;
+    }
+    const keywords = Array.isArray(conn.trigger_keywords) ? conn.trigger_keywords : [];
+    const matched = keywords.some((kw) => kw && promptLower.includes(String(kw).toLowerCase()));
+    if (!matched) continue;
+    const bit = Number((FeatureFlags as Record<string, number>)[conn.feature_flag] || 0);
+    if (bit) matchedFeatureMask |= bit;
+    if (
+      !mutationToolId &&
+      conn.mode === ConnectorMode.READ_WRITE &&
+      conn.difc?.mutations_require_ed25519 !== false &&
+      isMutationPrompt
+    ) {
+      mutationToolId = `connector.${conn.connector_id}.mutate`;
+    }
+  }
+
+  const addNode = (
+    id: string,
+    pillar: CapabilityPillarName,
+    directive: string,
+    fallbackTool = 'mesh.read_only',
+    applyConnectorFeatures = false,
+  ) => {
     nodes.push({
       node_id: id,
       pillar,
+      ...(applyConnectorFeatures && matchedFeatureMask
+        ? { req_features: matchedFeatureMask, opt_features: matchedFeatureMask }
+        : {}),
       instruction: `[${pillar}] ${directive} — Context: ${compound.prompt}`,
-      target_tool_id: toolFor(pillar, fallbackTool),
+      target_tool_id:
+        applyConnectorFeatures && mutationToolId ? mutationToolId : toolFor(pillar, fallbackTool),
       static_inputs: compound.inputs ?? [],
       fallbacks: [...defaultFallbacks],
     });
@@ -166,16 +205,34 @@ export function decomposeCompoundPrompt(
     addNode('n_memory', CapabilityPillar.MEMORY, 'Recall verified facts & past decisions');
   }
   if (mask & PillarMask.RESEARCH) {
-    addNode('n_research', CapabilityPillar.RESEARCH, 'Gather live trends, evidence & references', 'grok_bot.x_research');
+    addNode(
+      'n_research',
+      CapabilityPillar.RESEARCH,
+      'Gather live trends, evidence & references',
+      'grok_bot.x_research',
+      true,
+    );
   }
   if (mask & PillarMask.CODING) {
     addNode('n_coding', CapabilityPillar.CODING, 'Architect & implement verified code artifacts', 'claude_duet.code_draft');
   }
   if (mask & PillarMask.TASKS) {
-    addNode('n_tasks', CapabilityPillar.TASKS, 'Schedule calendar, workspace sheets & operational tasks');
+    addNode(
+      'n_tasks',
+      CapabilityPillar.TASKS,
+      'Schedule calendar, workspace sheets & operational tasks',
+      'mesh.read_only',
+      !(mask & PillarMask.RESEARCH),
+    );
   }
   if (mask & PillarMask.CONTENT) {
-    addNode('n_content', CapabilityPillar.CONTENT, 'Draft high-impact social/creator packaging');
+    addNode(
+      'n_content',
+      CapabilityPillar.CONTENT,
+      'Draft high-impact social/creator packaging',
+      'mesh.read_only',
+      !(mask & PillarMask.RESEARCH) && !(mask & PillarMask.TASKS),
+    );
   }
 
   if (nodes.length === 0) {

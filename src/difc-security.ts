@@ -154,6 +154,7 @@ export class DifcSecurityEngine {
   sharedSecret: string;
   db?: DatabaseSync;
   getSettings: () => MeshRuntimeSettings;
+  extraSecretLiterals?: () => string[];
   privateKey: crypto.KeyObject;
   publicKey: crypto.KeyObject;
   publicKeyPem: string;
@@ -166,12 +167,18 @@ export class DifcSecurityEngine {
 
   constructor(
     sharedSecret = process.env.PAM_DEFAULT_DEV_SECRET || 'ltt-dev-secret',
-    opts?: { db?: DatabaseSync; keyDir?: string; getSettings?: () => MeshRuntimeSettings },
+    opts?: {
+      db?: DatabaseSync;
+      keyDir?: string;
+      getSettings?: () => MeshRuntimeSettings;
+      extraSecretLiterals?: () => string[];
+    },
   ) {
     this.sharedSecret = sharedSecret;
     this.db = opts?.db;
     const fallback = createDefaultRuntimeSettings();
     this.getSettings = opts?.getSettings ?? (() => fallback);
+    this.extraSecretLiterals = opts?.extraSecretLiterals;
 
     const loaded = this.loadOrGenerateKeypair(opts?.keyDir);
     this.privateKey = loaded.privateKey;
@@ -194,19 +201,43 @@ export class DifcSecurityEngine {
   }
 
   syncToolPolicies(): void {
-    const configured = this.getSettings().security.tool_policies;
+    const settings = this.getSettings();
+    const configured = settings.security.tool_policies;
     const list = configured && configured.length > 0 ? configured : DEFAULT_TOOL_POLICIES;
     this.toolPolicies.clear();
     for (const p of list) {
       this.toolPolicies.set(p.tool_id, { ...p });
     }
+    for (const conn of Object.values(settings.connectors || {})) {
+      if (!conn || !conn.connector_id) continue;
+      this.toolPolicies.set(`connector.${conn.connector_id}.read`, {
+        tool_id: `connector.${conn.connector_id}.read`,
+        effect_class: EffectClass.READ_ONLY,
+        min_required_integrity: IntegrityLevel.UNTRUSTED_EXTERNAL,
+        allowed_egress_conf_mask: ConfidentialityMask.PUBLIC | ConfidentialityMask.WORKSPACE_INTERNAL,
+        allow_step_up: false,
+      });
+      this.toolPolicies.set(`connector.${conn.connector_id}.mutate`, {
+        tool_id: `connector.${conn.connector_id}.mutate`,
+        effect_class: EffectClass.EXTERNAL_MUTATION,
+        min_required_integrity:
+          conn.difc?.mutations_require_ed25519 !== false
+            ? IntegrityLevel.USER_VERIFIED
+            : IntegrityLevel.AGENT_INFERRED,
+        allowed_egress_conf_mask: ConfidentialityMask.PUBLIC | ConfidentialityMask.WORKSPACE_INTERNAL,
+        allow_step_up: true,
+      });
+    }
   }
 
   scrub(text: string): { cleanText: string; redactedCount: number } {
     const sec = this.getSettings().security;
+    const vaultLiterals = (this.extraSecretLiterals?.() ?? []).map((val) =>
+      val.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+    );
     return scrubSecrets(text, {
       enabled: sec.dlp_enabled,
-      customPatterns: sec.custom_dlp_patterns,
+      customPatterns: [...(sec.custom_dlp_patterns || []), ...vaultLiterals],
     });
   }
 

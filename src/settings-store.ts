@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  ConnectorDriver,
+  ConnectorMode,
   RoutingProtocol,
   createDefaultRuntimeSettings,
 } from '@let-them-talk/proto';
@@ -21,6 +23,10 @@ function deepMerge<T extends Record<string, any>>(base: T, patch: Record<string,
   const out: Record<string, any> = Array.isArray(base) ? [...base] : { ...base };
   for (const [key, val] of Object.entries(patch || {})) {
     if (val === undefined) continue;
+    if (val === null) {
+      delete out[key];
+      continue;
+    }
     if (isPlainObject(val) && isPlainObject(out[key])) {
       // Replace full maps for slot_aliases, preferred_plugins_by_pillar, plugin_overrides only when nested keys merge cleanly
       out[key] = deepMerge(out[key], val);
@@ -64,6 +70,39 @@ export function validateRuntimeSettings(settings: MeshRuntimeSettings): MeshRunt
   }
   if (!/^[a-z0-9]{2,12}$/.test(String(settings.branding.token_prefix || ''))) {
     throw new Error('branding.token_prefix must match /^[a-z0-9]{2,12}$/');
+  }
+  const validDrivers = Object.values(ConnectorDriver) as string[];
+  const validModes = Object.values(ConnectorMode) as string[];
+  if (settings.connectors && typeof settings.connectors === 'object') {
+    for (const [cid, conn] of Object.entries(settings.connectors)) {
+      if (!conn || typeof conn !== 'object') continue;
+      if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(cid)) {
+        throw new Error(`Invalid connector_id '${cid}'. Must match /^[a-z0-9][a-z0-9_-]{0,47}$/`);
+      }
+      if (!validDrivers.includes(String(conn.driver || ''))) {
+        throw new Error(
+          `Invalid connector driver '${conn.driver}' on '${cid}'. Expected one of: ${validDrivers.join(', ')}`,
+        );
+      }
+      if (!validModes.includes(String(conn.mode || ''))) {
+        throw new Error(
+          `Invalid connector mode '${conn.mode}' on '${cid}'. Expected one of: ${validModes.join(', ')}`,
+        );
+      }
+      if (!Array.isArray(conn.assigned_agents)) {
+        throw new Error(`connectors.${cid}.assigned_agents must be an array of plugin IDs`);
+      }
+      if (conn.secrets && typeof conn.secrets === 'object') {
+        for (const [sKey, sRef] of Object.entries(conn.secrets)) {
+          const v = String(sRef || '').trim();
+          if (v && !v.startsWith('secret:') && !v.startsWith('env:')) {
+            throw new Error(
+              `connectors.${cid}.secrets.${sKey} must use a 'secret:<KEY>' or 'env:<KEY>' reference, never inline plaintext`,
+            );
+          }
+        }
+      }
+    }
   }
   return settings;
 }

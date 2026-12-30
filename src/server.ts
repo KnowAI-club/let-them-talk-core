@@ -19,11 +19,13 @@ import type {
   NodeOutputEntry,
   NodeProgressEntry,
   OutcomeCodeName,
+  PlatformConnectorConfig,
   TaskDispatch,
   TaskGraph,
   TaskNode,
 } from '@let-them-talk/proto';
 import { ArtifactCasStore } from './cas-store.ts';
+import { ConnectorSecretVault } from './connector-secrets.ts';
 import { LeaseFenceAndWal } from './lease-fence.ts';
 import { SharedMemoryEngine } from './memory-engine.ts';
 import { DifcSecurityEngine, isNamespaceAllowed } from './difc-security.ts';
@@ -84,6 +86,7 @@ interface GraphRunState {
 export class ControlPlaneServer {
   db: DatabaseSync;
   settingsStore: RuntimeSettingsStore;
+  connectorVault: ConnectorSecretVault;
   cas: ArtifactCasStore;
   leaseWal: LeaseFenceAndWal;
   memory: SharedMemoryEngine;
@@ -118,14 +121,18 @@ export class ControlPlaneServer {
     this.settingsStore = new RuntimeSettingsStore(this.db, options.settingsFilePath);
     const getSettings = () => this.settingsStore.get();
 
+    const sharedSecret = options.sharedSecret ?? (process.env.PAM_DEFAULT_DEV_SECRET || 'ltt-dev-secret');
+    this.connectorVault = new ConnectorSecretVault(this.db, sharedSecret);
+
     const casDir = options.casDir ?? path.join('/tmp', `km-cas-${crypto.randomBytes(4).toString('hex')}`);
     this.cas = new ArtifactCasStore(casDir, getSettings);
     this.leaseWal = new LeaseFenceAndWal(this.db);
     this.memory = new SharedMemoryEngine(this.db, getSettings);
-    this.security = new DifcSecurityEngine(options.sharedSecret ?? (process.env.PAM_DEFAULT_DEV_SECRET || 'ltt-dev-secret'), {
+    this.security = new DifcSecurityEngine(sharedSecret, {
       db: this.db,
       keyDir: dbPath !== ':memory:' ? path.dirname(path.resolve(dbPath)) : undefined,
       getSettings,
+      extraSecretLiterals: () => this.connectorVault.getAllPlaintextSecretsForDlp(),
     });
     this.router = new BanditUtilityRouter(getSettings);
     this.broker = new DeadlockAndYieldBroker();
@@ -163,6 +170,28 @@ export class ControlPlaneServer {
     });
 
     this.registerServices();
+  }
+
+  getResolvedConnectorsForAgent(
+    pluginId: string,
+  ): Array<PlatformConnectorConfig & { resolved_secrets: Record<string, string> }> {
+    const connectors = this.settingsStore.get().connectors || {};
+    const out: Array<PlatformConnectorConfig & { resolved_secrets: Record<string, string> }> = [];
+    for (const conn of Object.values(connectors)) {
+      if (!conn || !conn.enabled) continue;
+      const agents = Array.isArray(conn.assigned_agents) ? conn.assigned_agents : [];
+      if (!agents.includes('*') && !agents.includes(pluginId)) continue;
+      const resolved: Record<string, string> = {};
+      for (const [k, ref] of Object.entries(conn.secrets || {})) {
+        const val = this.connectorVault.resolveSecretRef(String(ref || ''));
+        if (val) resolved[k] = val;
+      }
+      out.push({
+        ...conn,
+        resolved_secrets: resolved,
+      });
+    }
+    return out;
   }
 
   emitAudit(category: string, pluginId: string, graphId: string, summary: string, meta: Record<string, unknown> = {}): void {
@@ -526,7 +555,7 @@ export class ControlPlaneServer {
     const dagCfg = this.settingsStore.get().dag;
     let graph: TaskGraph;
     if (req.compound) {
-      graph = decomposeCompoundPrompt(req.compound, dagCfg);
+      graph = decomposeCompoundPrompt(req.compound, dagCfg, this.settingsStore.get().connectors);
     } else if (req.graph) {
       graph = req.graph;
       if (!graph.graph_id) graph.graph_id = `grp_${crypto.randomBytes(6).toString('hex')}`;

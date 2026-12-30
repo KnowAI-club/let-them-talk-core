@@ -20,3 +20,5 @@ export { ControlPlaneServer } from './server.ts';
 export type { ControlPlaneServerOptions } from './server.ts';
 export { RuntimeSettingsStore, validateRuntimeSettings } from './settings-store.ts';
 export type { StoredSettingsSnapshot } from './settings-store.ts';
+export { ConnectorSecretVault } from './connector-secrets.ts';
+export type { ConnectorSecretMeta } from './connector-secrets.ts';
